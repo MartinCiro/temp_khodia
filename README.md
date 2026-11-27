@@ -1,6 +1,3 @@
-Aquí tienes una versión mejorada de tu guía, con correcciones de formato, mayor claridad y consistencia en la información:  
-
----
 
 # 📌 **Guía para Configurar un Contenedor Postgres con Docker**
 
@@ -123,10 +120,3 @@ Este proyecto sigue una organización modular basada en **arquitectura hexagonal
 - **`/interfaces/api`** → Define los controladores, módulos y DTOs para la API REST.  
 - **`/config`** → Configuración general del proyecto (variables de entorno, NestJS, etc.).  
 - **`/shared`** → Código reutilizable (utilidades, excepciones, middlewares).  
-
-Esta estructura modular **facilita la escalabilidad y el mantenimiento** del código. 🚀  
-
----
-
-🔹 **Con estos pasos, tu entorno estará listo para funcionar sin problemas.**  
----  
