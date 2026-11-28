@@ -1,6 +1,6 @@
 // src/interface/DBConn.ts
 import { Pool } from 'pg';
-import config from '../config';
+import config from '@/config';
 
 const dbauth = {
   user: config.UserDB,

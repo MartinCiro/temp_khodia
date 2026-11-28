@@ -1,48 +1,51 @@
-import { Injectable, CanActivate, ExecutionContext, UnauthorizedException } from '@nestjs/common';
-import { Reflector } from '@nestjs/core';
-import { verifyJWT } from '../service/jwtService'; 
-
-// Caché en memoria para almacenar información de usuarios autenticados
-const userCache = new Map<string, any>();
+import { Injectable, CanActivate, ExecutionContext, UnauthorizedException, Inject } from '@nestjs/common';
+import { CookieSignerPort } from '../ports/cookie-signer.port';
+import { SessionRepositoryPort } from '../ports/session-repository.port';
 
 @Injectable()
 export class AuthGuard implements CanActivate {
-  constructor(private reflector: Reflector) {}
+  constructor(
+    @Inject('CookieSignerPort') private readonly cookieSigner: CookieSignerPort,
+    @Inject('SessionRepositoryPort') private readonly sessionRepo: SessionRepositoryPort,
+  ) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
     const request = context.switchToHttp().getRequest();
-    const token = request.headers['jwt'] || request.headers['authorization'];
-
-    if (!token) {
-      throw new UnauthorizedException('No se ha proporcionado token');
+    
+    // 1. Extraer y verificar la cookie
+    const cookieValue = request.cookies?.['tk'];
+    if (!cookieValue) {
+      throw new UnauthorizedException('Cookie de autenticación faltante');
     }
 
-    // Validar formato del token con una expresión regular
-    const jwtRegex = /^[A-Za-z0-9-_]+\.[A-Za-z0-9-_]+\.[A-Za-z0-9-_]+$/;
-    if (!jwtRegex.test(token)) {
-      throw new UnauthorizedException('El token proporcionado no tiene un formato válido');
+    const payload = await this.cookieSigner.verify(cookieValue);
+    if (!payload) {
+      throw new UnauthorizedException('Cookie inválida, manipulada o expirada');
     }
 
-    try {
-      const { userInfo, jwt } = await verifyJWT(token);
-      
-      // Almacenar usuario en caché
-      if (!userInfo.userInfo?.id_user) throw new UnauthorizedException('Token inválido');
-      userCache.set(userInfo.userInfo.id_user.toString(), userInfo);
-
-      // Adjuntar la información del usuario a la solicitud
-      request.user = userInfo;
-      if (jwt) request.newToken = jwt;
-
-      return true;
-    } catch (error: any) {
-      throw new UnauthorizedException(error.data || 'Token inválido o expirado');
+    // 2. ✅ NUEVO: Validar que la sesión esté activa en Redis
+    const sessionActive = await this.sessionRepo.sessionExists(payload.id_user);
+    if (!sessionActive) {
+      throw new UnauthorizedException('Sesión expirada o cerrada. Por favor, inicie sesión nuevamente.');
     }
-  }
 
-  // Método estático para obtener información del usuario desde la caché
-  static getUserInfo(id_user: string) {
-    return userCache.get(id_user);
+    // 3. (Opcional) Obtener TTL para el interceptor de refresco
+    const ttl = await this.sessionRepo.getSessionTTL(payload.id_user);
+    
+    // 4. Inyectar usuario en el request (estructura que espera PermissionsGuard)
+    request.user = {
+      userInfo: {
+        id_user: payload.id_user,
+        usuario: payload.usuario,
+        id_rol: payload.id_rol,
+        rol: payload.rol,
+        permisos: payload.permisos || [],
+      },
+      session: {
+        ttlSeconds: ttl, // Útil para el interceptor de refresco
+      },
+    };
+
+    return true;
   }
 }
-

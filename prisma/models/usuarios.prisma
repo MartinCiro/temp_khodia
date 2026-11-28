@@ -9,6 +9,5 @@ model Usuario {
   rol    Rol    @relation(fields: [id_rol], references: [id], onDelete: Restrict, onUpdate: NoAction)
   estado Estado @relation(fields: [id_estado], references: [id])
 
-  pedidos   Pedido[]
   @@map("usuarios") 
 }

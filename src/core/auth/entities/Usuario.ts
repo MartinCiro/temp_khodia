@@ -1,23 +1,16 @@
-import { PasswordService } from "../service/PasswordService";
+import * as bcrypt from 'bcryptjs';
 
 export class Usuario {
-    private encryptedPassword: string;
+  constructor(
+    public readonly email: string,
+    public readonly password: string,
+  ) {}
 
-    constructor(
-        public readonly email: string,
-        password: string,
-        public readonly id_rol?: number,
-        public readonly status?: number,
-        isEncrypted: boolean = false 
-    ) {
-        this.encryptedPassword = isEncrypted ? password : PasswordService.encodePassword(password);
-    }
+  getEncryptedPassword(): string {
+    return bcrypt.hashSync(this.password, 10);
+  }
 
-    getEncryptedPassword(): string {
-        return this.encryptedPassword;
-    }
-
-    comparePassword(plainPassword: string): boolean {
-        return PasswordService.comparePasswords(plainPassword, this.encryptedPassword);
-    }
+  comparePassword(plainPassword: string): boolean {
+    return bcrypt.compareSync(plainPassword, this.password);
+  }
 }

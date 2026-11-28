@@ -1,7 +1,7 @@
 import { Module } from '@nestjs/common';
-import { UsuarioModule } from './interfaces/api/usuarios/usuario.module';
-import { PedidoModule } from './interfaces/api/pedidos/pedido.module';
-import { AuthModule } from './interfaces/api/auth/auth.module';
+import { UsuarioModule } from '@interfaces/api/usuarios/usuario.module';
+import { AuthModule } from '@interfaces/api/auth/auth.module';
+import { RedisModule } from '@infrastructure/redis/redis.module';
 import { AppController } from './app.controller';
 import { ServeStaticModule } from '@nestjs/serve-static';
 import * as path from 'path';
@@ -12,8 +12,8 @@ import * as path from 'path';
       rootPath: path.join(__dirname, '..', 'public'),
       serveRoot: '/api-docs'
     }),
+    RedisModule,
     UsuarioModule,
-    PedidoModule,
     AuthModule,
   ],
   controllers: [AppController],

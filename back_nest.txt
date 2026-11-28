@@ -1,0 +1,2695 @@
+===== ./docker-compose.yml =====
+services:
+  database:
+    image: postgres:latest
+    container_name: psql2
+    restart: always
+    environment:
+      POSTGRES_DB: bd_mims
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ciro
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data  
+      - ./src/bd_backup/backup.dump:/docker-entrypoint-initdb.d/backup.dump
+    entrypoint: ["/bin/bash", "-c", "docker-entrypoint.sh postgres & sleep 10 && pg_restore -U postgres -d bd_mims --no-owner --no-privileges /docker-entrypoint-initdb.d/backup.dump && psql -U postgres -d bd_mims -f /docker-entrypoint-initdb.d/ajustar_secuencias.sql"]
+    networks:
+      - app_network
+
+  app:
+    build: .
+    env_file:
+      - .env
+    container_name: nestjs_app
+    restart: always
+    depends_on:
+      - database
+    ports:
+      - "4000:4000"
+    environment:
+      - NODE_ENV=Dev
+      - DB_HOST=database
+      - DB_PORT=5432
+      - DB_USER=postgres
+      - DB_PASSWORD=ciro
+      - DB_NAME=bd_mims
+      - NATS_URL=nats://nats:4222
+    volumes:
+      - .:/usr/src/app
+      - /usr/src/app/node_modules
+    networks:
+      - app_network
+    command: ["sh", "-c", "npm install && npm run dev"]
+
+  nats:
+    image: nats:latest
+    container_name: nats_server
+    restart: always
+    ports:
+      - "4222:4222"
+      - "8222:8222"
+    networks:
+      - app_network
+
+networks:
+  app_network:
+    driver: bridge
+
+volumes:
+  pg_data:
+===== ./src/routes.ts =====
+import { Module } from '@nestjs/common';
+import { UsuarioModule } from '@interfaces/api/usuarios/usuario.module';
+import { PedidoModule } from '@interfaces/api/pedidos/pedido.module';
+import { AuthModule } from '@interfaces/api/auth/auth.module';
+import { AppController } from './app.controller';
+import { ServeStaticModule } from '@nestjs/serve-static';
+import * as path from 'path';
+
+@Module({
+  imports: [
+    ServeStaticModule.forRoot({
+      rootPath: path.join(__dirname, '..', 'public'),
+      serveRoot: '/api-docs'
+    }),
+    UsuarioModule,
+    PedidoModule,
+    AuthModule,
+  ],
+  controllers: [AppController],
+})
+export class AppModule {}
+
+===== ./src/core/pedidos/pedidoPort.ts =====
+export default interface PedidosPort {
+    crearPedidos(pedidoData: {
+        descripcion: string;
+        fecha: Date;
+        email: string;
+        estado?: number | string;
+    }): Promise<any>;
+    obtenerPedidos(): Promise<any>;
+    obtenerPedidosXusuario(pedidoData: { email: string | number; }): Promise<any>;
+    obtenerPedidosXid(pedidoData: { id_pedido: string | number; }): Promise<any>;
+    delPedido(pedidoData: { id_pedido: string | number; }): Promise<any>;
+
+    actualizaPedido(pedidoData: {
+        id_pedido: string | number;
+        descripcion?: string;
+        fecha?: Date;
+        id_estado?: number;
+    }): Promise<any>;
+}
+
+
+===== ./src/core/pedidos/__tests__/pedido.service.spec.ts =====
+import { Test, TestingModule } from '@nestjs/testing';
+import { PedidoService } from '../pedidoService';
+import PedidosPort from '../pedidoPort';
+import { PedidosPortToken } from '@interfaces/api/pedidos/pedido-port.token';
+
+describe('PedidoService', () => {
+  let pedidoService: PedidoService;
+  let mockPedidoPort: jest.Mocked<PedidosPort>;
+
+  beforeEach(async () => {
+    const module: TestingModule = await Test.createTestingModule({
+      providers: [
+        PedidoService,
+        {
+          provide: PedidosPortToken,
+          useValue: {
+            crearPedidos: jest.fn(),
+            obtenerPedidos: jest.fn(),
+            obtenerPedidosXusuario: jest.fn(),
+            obtenerPedidosXid: jest.fn(),
+            delPedido: jest.fn(),
+            actualizaPedido: jest.fn(),
+          },
+        },
+      ],
+    }).compile();
+
+    pedidoService = module.get<PedidoService>(PedidoService);
+    mockPedidoPort = module.get<jest.Mocked<PedidosPort>>(PedidosPortToken);
+  });
+
+  it('Debe encontrar un pedido por ID', async () => {
+    const mockPedido = { 
+      id_pedido: 1, 
+      descripcion: "Pedido de prueba", 
+      fecha: new Date("2024-03-01"), 
+      email: "s@gmail.com",
+      estado: "pendiente"
+    };
+
+    // Simulamos la respuesta correcta del método obtenerPedidosXid
+    mockPedidoPort.obtenerPedidosXid.mockResolvedValue(mockPedido);
+
+    // Llamamos con el ID correcto
+    const pedido = await pedidoService.obtenerPedidoXid({ id_pedido: 1 });
+
+    // Validamos la respuesta esperada
+    expect(pedido).toEqual(mockPedido);
+    expect(mockPedidoPort.obtenerPedidosXid).toHaveBeenCalledWith({ id_pedido: 1 });
+  });
+});
+
+===== ./src/core/pedidos/pedidoService.ts =====
+import { Injectable, Inject } from '@nestjs/common';
+import PedidosPort from './pedidoPort';
+
+interface PedidoData {
+  descripcion: string;
+  fecha: Date;
+  email: string; 
+  estado?: number | string; 
+}
+
+interface PedidoDataXid {
+  id_pedido: number | string;
+}
+
+type PedidoDataXusuario = Pick<PedidoData, 'email'>;
+
+
+interface PedidoDataUpdate extends PedidoDataXid, Partial<Omit<PedidoData, 'email'>> {}
+
+
+
+@Injectable() 
+export class PedidoService {
+  constructor(
+    @Inject('PedidosPort') private pedidoPort: PedidosPort
+  ) {}
+
+  async obtenerPedidos() {
+    return await this.pedidoPort.obtenerPedidos();
+  }
+
+  async crearPedido(pedidoData: PedidoData) {
+    return await this.pedidoPort.crearPedidos(pedidoData);
+  }
+
+  async obtenerPedidoXusuario(pedidoDataxUsuario: PedidoDataXusuario) {
+    return await this.pedidoPort.obtenerPedidosXusuario(pedidoDataxUsuario);
+  }
+
+  async obtenerPedidoXid(pedidoData: PedidoDataXid) {
+    return await this.pedidoPort.obtenerPedidosXid(pedidoData);
+  }
+
+  async upPedido(pedidoData: PedidoDataUpdate) {
+    return await this.pedidoPort.actualizaPedido(pedidoData);
+  }
+
+  async delPedido(pedidoData: PedidoDataXid) {
+    return await this.pedidoPort.delPedido(pedidoData);
+  }
+}
+
+===== ./src/core/auth/authService.ts =====
+import { Usuario } from './entities/Usuario';
+import { generateJWT } from './service/jwtService';
+import { natsService } from '../../lib/nats';
+
+import { Injectable, Inject } from '@nestjs/common';
+import AuthPort from './authPort';
+import { ResponseBody } from '@interfaces/api/models/ResponseBody';
+
+@Injectable() 
+export default class AuthService {
+    constructor(
+        @Inject('AuthPort') private authPort: AuthPort
+      ) {}
+
+      async loginUser({ email, password }: { email: string; password: string }): Promise<ResponseBody<any>> {
+        try {
+            const usuarioRetrieved = await this.authPort.retrieveUser({ email });
+            if (!usuarioRetrieved) throw new Error('Usuario o contraseña inválida');
+            
+            const isPasswordValid = new Usuario(
+                usuarioRetrieved.id_user,
+                usuarioRetrieved.password, 
+                usuarioRetrieved.id_rol,
+                usuarioRetrieved.status,
+                true
+            ).comparePassword(password);
+            if (!isPasswordValid) throw new Error('Usuario o contraseña inválida');
+            
+            // Generar el JWT
+            const token = generateJWT({ 
+                id_user: usuarioRetrieved.id_user, 
+                nombre: usuarioRetrieved.usuario, 
+                id_rol: usuarioRetrieved.id_rol,
+                permisos: usuarioRetrieved.permisos 
+            });
+            // Publicar el evento
+            await natsService.publish('usuario.logeado', { 
+                id_user: usuarioRetrieved.id_user, 
+                usuario: usuarioRetrieved.usuario,
+                id_rol: usuarioRetrieved.id_rol,
+                rol: usuarioRetrieved.rol,
+                permisos: usuarioRetrieved.permisos,  
+                timestamp: new Date().toISOString() 
+            });
+            
+            return {
+                ok: true,
+                statusCode: 200,
+                result: {
+                    token,
+                    usuario: {
+                        email: usuarioRetrieved.id_user,
+                        nombre: usuarioRetrieved.usuario,
+                        rol: usuarioRetrieved.id_rol
+                    }
+                }
+            };
+        } catch (error) {
+            return {
+                ok: false,
+                statusCode: 401,
+                result: 'Usuario o contraseña inválida'
+            };
+        }
+    }
+    
+}
+
+===== ./src/core/auth/decorators/permissions.decorator.ts =====
+import { SetMetadata } from '@nestjs/common';
+
+export const Permissions = (...permissions: string[]) => SetMetadata('permissions', permissions);
+
+===== ./src/core/auth/service/PasswordService.ts =====
+import bcrypt from 'bcryptjs';
+import config from '@/config';
+
+export class PasswordService {
+  static encodePassword(password: string): string {
+    const saltRounds = config.SALT?.toString() ? parseInt(config.SALT) : 10; 
+    const salt = bcrypt.genSaltSync(saltRounds);
+    return bcrypt.hashSync(password, salt);
+  }
+
+  static comparePasswords(plainPassword: string, hashedPassword: string): boolean {
+    return bcrypt.compareSync(plainPassword, hashedPassword);
+  }
+}
+
+===== ./src/core/auth/service/jwtService.ts =====
+import jwt from 'jsonwebtoken';
+import config from '@/config';
+
+interface JwtPayload {
+    userInfo: any;
+    id_user: number;
+    username: string;
+    id_rol: number;
+    exp?: number;
+}
+
+export const generateJWT = (userInfo: any): string => {
+    if (!config.JWT_SECRETO) throw new Error("JWT_SECRETO no está definido en la configuración.");
+
+    return jwt.sign({ userInfo }, config.JWT_SECRETO, { expiresIn: 3600 });
+};
+
+export const verifyJWT = async (token: string): Promise<{ userInfo: JwtPayload; jwt?: string }> => {
+    let response: { userInfo: JwtPayload; jwt?: string } = { userInfo: {} as JwtPayload };
+
+    // Decodificar sin verificar la firma
+    const decoded = jwt.decode(token) as JwtPayload | null;
+
+    if (!decoded || !decoded.userInfo?.id_user) throw { ok: false, status_cod: 401, data: "El JWT es inválido" };
+
+    // Si está en entorno de desarrollo, retornar sin verificar
+    if (config.env === 'Dev') return { userInfo: decoded };
+
+    try {
+        // Verificar firma
+        if (!config.JWT_SECRETO) throw new Error("JWT_SECRETO no está definido en la configuración.");
+
+        // Verificar el token
+        const verified = jwt.verify(token, config.JWT_SECRETO) as JwtPayload;
+        // Calcular tiempo restante hasta la expiración
+        if (verified.exp) {
+            const expireDate = new Date(verified.exp * 1000);
+            const now = new Date();
+            const diffMins = Math.round((expireDate.getTime() - now.getTime()) / 60000);
+
+            // Regenerar token si le quedan menos de 10 minutos
+            if (diffMins < 10) response.jwt = generateJWT(verified);
+        }
+
+        response.userInfo = verified;
+        return response;
+
+    } catch (error: any) {
+        throw error.name === 'TokenExpiredError' ? { ok: false, status_cod: 401, data: 'JWT expirado. Por favor inicie sesión nuevamente' } : { ok: false, status_cod: 401, data: "El JWT es inválido" };
+    }
+};
+
+
+===== ./src/core/auth/authPort.ts =====
+export default interface AuthPort {
+    retrieveUser(authData: { email: string; }): Promise<any>;
+}
+
+===== ./src/core/auth/guards/auth.guard.ts =====
+import { Injectable, CanActivate, ExecutionContext, UnauthorizedException } from '@nestjs/common';
+import { Reflector } from '@nestjs/core';
+import { verifyJWT } from '../service/jwtService'; 
+
+// Caché en memoria para almacenar información de usuarios autenticados
+const userCache = new Map<string, any>();
+
+@Injectable()
+export class AuthGuard implements CanActivate {
+  constructor(private reflector: Reflector) {}
+
+  async canActivate(context: ExecutionContext): Promise<boolean> {
+    const request = context.switchToHttp().getRequest();
+    const token = request.headers['jwt'] || request.headers['authorization'];
+
+    if (!token) {
+      throw new UnauthorizedException('No se ha proporcionado token');
+    }
+
+    // Validar formato del token con una expresión regular
+    const jwtRegex = /^[A-Za-z0-9-_]+\.[A-Za-z0-9-_]+\.[A-Za-z0-9-_]+$/;
+    if (!jwtRegex.test(token)) {
+      throw new UnauthorizedException('El token proporcionado no tiene un formato válido');
+    }
+
+    try {
+      const { userInfo, jwt } = await verifyJWT(token);
+      
+      // Almacenar usuario en caché
+      if (!userInfo.userInfo?.id_user) throw new UnauthorizedException('Token inválido');
+      userCache.set(userInfo.userInfo.id_user.toString(), userInfo);
+
+      // Adjuntar la información del usuario a la solicitud
+      request.user = userInfo;
+      if (jwt) request.newToken = jwt;
+
+      return true;
+    } catch (error: any) {
+      throw new UnauthorizedException(error.data || 'Token inválido o expirado');
+    }
+  }
+
+  // Método estático para obtener información del usuario desde la caché
+  static getUserInfo(id_user: string) {
+    return userCache.get(id_user);
+  }
+}
+
+
+===== ./src/core/auth/guards/permissions.guard.ts =====
+import { Injectable, CanActivate, ExecutionContext, ForbiddenException } from '@nestjs/common';
+import { Reflector } from '@nestjs/core';
+import { AuthGuard } from './auth.guard';
+
+@Injectable()
+export class PermissionsGuard implements CanActivate {
+  constructor(private reflector: Reflector) {}
+
+  canActivate(context: ExecutionContext): boolean {
+    const requiredPermissions = this.reflector.get<string[]>('permissions', context.getHandler()) || [];
+    if (!requiredPermissions.length) return true; 
+
+    const request = context.switchToHttp().getRequest();
+
+    const userCacheData = AuthGuard.getUserInfo(request?.user?.userInfo?.id_user);
+    const user = userCacheData?.userInfo;
+
+    if (!user || !user.permisos) {
+      throw new ForbiddenException('No posee permisos para realizar esta acción');
+    }
+
+    // Verificar si el usuario tiene al menos uno de los permisos requeridos
+    const hasPermission = requiredPermissions.some(permiso => user.permisos.includes(permiso));
+
+    if (!hasPermission) {
+      throw new ForbiddenException('No posee permisos suficientes');
+    }
+
+    return true;
+  }
+}
+
+===== ./src/core/auth/__tests__/auth.service.spec.ts =====
+import { Test, TestingModule } from '@nestjs/testing';
+import AuthService from '../authService';
+import AuthPortt from '../authPort';
+import { AuthPort } from '@interfaces/api/auth/auth-port.token';
+import bcrypt from 'bcryptjs';
+import config from '@/config';
+
+describe('AuthService', () => {
+  let authService: AuthService;
+  let mockAuthPort: jest.Mocked<AuthPortt>;
+  let hashedPassword: string;
+
+  beforeEach(async () => {
+    hashedPassword = await bcrypt.hash("123456", config.SALT?.toString() ? parseInt(config.SALT) : 10);
+    const module: TestingModule = await Test.createTestingModule({
+      providers: [
+        AuthService,
+        {
+          provide: AuthPort, 
+          useValue: {
+            retrieveUser: jest.fn(), 
+          },
+        },
+      ],
+    }).compile();
+
+    authService = module.get<AuthService>(AuthService);
+    mockAuthPort = module.get<jest.Mocked<AuthPortt>>(AuthPort);
+  });
+
+  it('Debe encontrar un usuario por email', async () => {
+    const mockUser = { 
+      id_user: "s@gmail.com", 
+      usuario: "Ciro",
+      password: hashedPassword,  
+      id_rol: 2, 
+      status: "activo", 
+      permisos: ["read", "write"] 
+    };
+
+    mockAuthPort.retrieveUser.mockResolvedValue(mockUser);
+
+    const auth = await authService.loginUser({ email: "s@gmail.com", password: "123456" });
+    expect(auth.ok).toBe(true);
+    expect(auth.result.usuario.email).toBe(mockUser.id_user); 
+    expect(mockAuthPort.retrieveUser).toHaveBeenCalledWith({ email: "s@gmail.com" });
+  });
+});
+
+===== ./src/core/auth/entities/Usuario.ts =====
+import { PasswordService } from "../service/PasswordService";
+
+export class Usuario {
+    private encryptedPassword: string;
+
+    constructor(
+        public readonly email: string,
+        password: string,
+        public readonly id_rol?: number,
+        public readonly status?: number,
+        isEncrypted: boolean = false 
+    ) {
+        this.encryptedPassword = isEncrypted ? password : PasswordService.encodePassword(password);
+    }
+
+    getEncryptedPassword(): string {
+        return this.encryptedPassword;
+    }
+
+    comparePassword(plainPassword: string): boolean {
+        return PasswordService.comparePasswords(plainPassword, this.encryptedPassword);
+    }
+}
+
+===== ./src/core/usuarios/__tests__/usuario.service.spec.ts =====
+import { Test, TestingModule } from '@nestjs/testing';
+import { UsuarioService } from '../usuarioService';
+import UsuariosPort  from '../usuarioPort';
+import { UsuariosPortToken } from '@interfaces/api/usuarios/usuario-port.token';
+
+describe('UsuarioService', () => {
+  let usuarioService: UsuarioService;
+  let mockUsuarioPort: jest.Mocked<UsuariosPort>;
+
+  beforeEach(async () => {
+    const module: TestingModule = await Test.createTestingModule({
+      providers: [
+        UsuarioService,
+        {
+            provide: UsuariosPortToken,
+          useValue: {
+            crearUsuarios: jest.fn(),
+            obtenerUsuarios: jest.fn(),
+            obtenerUsuariosXid: jest.fn(),
+            delUsuario: jest.fn(),
+            actualizaUsuario: jest.fn(),
+          },
+        },
+      ],
+    }).compile();
+
+    usuarioService = module.get<UsuarioService>(UsuarioService);
+    mockUsuarioPort = module.get<jest.Mocked<UsuariosPort>>(UsuariosPortToken);
+  });
+
+  it('Debe encontrar un usuario por email', async () => {
+    const mockUser = { id: 1, nombres: "Ciro", email: "s@gmail.com" };
+
+    // El método espera un objeto con `{ email }`
+    mockUsuarioPort.obtenerUsuariosXid.mockResolvedValue(mockUser);
+
+    // Llamar con el objeto correcto
+    const usuario = await usuarioService.obtenerUsuarioXid({ email: "s@gmail.com" });
+
+    expect(usuario).toEqual(mockUser);
+    expect(mockUsuarioPort.obtenerUsuariosXid).toHaveBeenCalledWith({ email: "s@gmail.com" });
+  });
+});
+
+===== ./src/core/usuarios/usuarioPort.ts =====
+export default interface UsuariosPort {
+    crearUsuarios(usuarioData: { nombres: string; email: string; pass: string; estado?: number | string; id_rol: number | string; }): Promise<any>;
+    obtenerUsuarios(): Promise<any>;
+    obtenerUsuariosXid(usuarioData: { email: string | number; }): Promise<any>;
+    delUsuario(usuarioData: { email: string | number; }): Promise<any>;
+    actualizaUsuario(usuarioData: { nombres?: string; email?: string; pass?: string; estado?: number | string; id_rol?: number | string; }): Promise<any>;
+}
+
+
+===== ./src/core/usuarios/usuarioService.ts =====
+import { Injectable, Inject } from '@nestjs/common';
+import UsuariosPort from './usuarioPort';
+
+interface UsuarioData {
+  nombres: string;
+  email: string;
+  pass: string; 
+  estado?: number | string; 
+  id_rol: number | string; 
+}
+
+interface UsuarioDataXid {
+  email: string;
+}
+
+interface UsuarioDataUpdate extends Partial<UsuarioData> {}
+
+@Injectable() 
+export class UsuarioService {
+  constructor(
+    @Inject('UsuariosPort') private usuarioPort: UsuariosPort
+  ) {}
+
+  async obtenerUsuarios() {
+    return await this.usuarioPort.obtenerUsuarios();
+  }
+
+  async crearUsuario(usuarioData: UsuarioData) {
+    return await this.usuarioPort.crearUsuarios(usuarioData);
+  }
+
+  async obtenerUsuarioXid(usuarioData: UsuarioDataXid) {
+    return await this.usuarioPort.obtenerUsuariosXid(usuarioData);
+  }
+
+  async upUsuario(usuarioData: UsuarioDataUpdate) {
+    return await this.usuarioPort.actualizaUsuario(usuarioData);
+  }
+
+  async delUsuario(usuarioData: UsuarioDataXid) {
+    return await this.usuarioPort.delUsuario(usuarioData);
+  }
+}
+
+===== ./src/core/port/messaging-port.ts =====
+export interface MessagingPort {
+    publish(subject: string, data: any): Promise<void>;
+    subscribe(subject: string, callback: (data: any) => void): void;
+}
+  
+===== ./src/app.ts =====
+import { NestFactory } from '@nestjs/core';
+import { AppModule } from './routes';
+
+async function createApp() {
+  const app = await NestFactory.create(AppModule);
+  app.enableCors();
+  return app;
+}
+
+export default createApp();
+
+===== ./src/interfaces/adapter/nats/nats.service.ts =====
+// interface/adapter/nats/nats.service.ts
+import { Injectable } from '@nestjs/common';
+import { connect, NatsConnection } from 'nats';
+import { MessagingPort } from '@core/port/messaging-port';
+
+@Injectable()
+export class NatsService implements MessagingPort {
+  private ncPromise: Promise<NatsConnection>;
+
+  constructor() {
+    this.ncPromise = connect({ servers: 'nats://127.0.0.1:4222' });
+  }
+
+  async publish(subject: string, data: any): Promise<void> {
+    const nc = await this.ncPromise;
+    nc.publish(subject, new TextEncoder().encode(JSON.stringify(data)));
+  }
+
+  async subscribe(subject: string, callback: (data: any) => void): Promise<void> {
+    const nc = await this.ncPromise;
+    const sub = nc.subscribe(subject);
+    for await (const msg of sub) {
+      callback(JSON.parse(new TextDecoder().decode(msg.data)));
+    }
+  }
+}
+
+===== ./src/interfaces/DBConn.ts =====
+// src/interface/DBConn.ts
+import { Pool } from 'pg';
+import config from '@/config';
+
+const dbauth = {
+  user: config.UserDB,
+  password: config.PasswordBD,
+  host: config.ServerDB,
+  port: parseInt(config.PortDB ?? '', 10),
+  database: config.Database,
+};
+
+/**
+ * Método para conectarse a la base de datos
+ * @returns {Promise<Pool>}
+ */
+function getConnection() {
+  return new Pool(dbauth);
+}
+
+export default getConnection;
+===== ./src/interfaces/api/pedidos/pedido-port.token.ts =====
+export const PedidosPortToken = 'PedidosPort';
+===== ./src/interfaces/api/pedidos/pedidoController.ts =====
+import {
+  Controller, Post, Body, HttpException, HttpStatus, HttpCode,
+  UsePipes, ValidationPipe, Get, Put, Delete, UseGuards, Req
+} from '@nestjs/common';
+import { PedidoService } from '@core/pedidos/pedidoService';
+import { ResponseBody } from '../models/ResponseBody';
+import { CrearPedidoDto } from './dtos/crearPedido.dto';
+import { ObtenerPedidosDto } from './dtos/obtenerPedido.dto';
+import { ActualizarPedidoDto } from './dtos/actualizarPedido.dto';
+import { EliminarPedidoDto } from './dtos/eliminarPedido.dto';
+import { ListarPedidosUsuarioDto } from './dtos/listarPedidosUsuario.dto';
+import { AuthGuard } from '@core/auth/guards/auth.guard';
+import { PermissionsGuard } from '@core/auth/guards/permissions.guard';
+import { Permissions } from '@core/auth/decorators/permissions.decorator';
+
+@Controller('pedidos')
+@UseGuards(AuthGuard) 
+export class PedidoController {
+  constructor(private readonly pedidoService: PedidoService) { }
+
+  @Post()
+  @HttpCode(HttpStatus.CREATED)
+  @UseGuards(PermissionsGuard)
+  @Permissions('Escritura')
+  @UsePipes(new ValidationPipe({ whitelist: true, transform: true, exceptionFactory: (errors) => {
+    const mensajes = errors.map(err => ({
+      campo: err.property,
+      mensaje: err.constraints ? Object.values(err.constraints).join(', ') : ''
+    }));
+    return new HttpException(new ResponseBody(false, HttpStatus.BAD_REQUEST, mensajes), HttpStatus.BAD_REQUEST);
+  }}))
+  async crearPedido(@Body() body: CrearPedidoDto, @Req() request: any): Promise<ResponseBody<string>> {
+    try {
+      const user = request.user;
+
+      if (!user || !user.userInfo || !user.userInfo.id_user) {
+        throw new HttpException('Usuario no autenticado', HttpStatus.UNAUTHORIZED);
+      }
+
+      await this.pedidoService.crearPedido({ ...body, email: user.userInfo.id_user });
+
+      return new ResponseBody<string>(true, 201, "Se ha creado el pedido exitosamente");
+    } catch (error) {
+      this.handleException(error);
+    }
+  }
+
+  @Get('xUser')
+  @HttpCode(HttpStatus.OK)
+  @UseGuards(PermissionsGuard)
+  @Permissions('Lectura')
+  @UsePipes(new ValidationPipe({ whitelist: true, transform: true, exceptionFactory: (errors) => {
+    const mensajes = errors.map(err => ({
+      campo: err.property,
+      mensaje: err.constraints ? Object.values(err.constraints).join(', ') : ''
+    }));
+    return new HttpException(new ResponseBody(false, HttpStatus.BAD_REQUEST, mensajes), HttpStatus.BAD_REQUEST);
+  }}))
+  async obtenerPedidosxUser(@Body() body: ListarPedidosUsuarioDto, @Req() request: any): Promise<ResponseBody<any>> {
+    const user = request.user;
+
+      if (!user || !user.userInfo || !user.userInfo.id_user) throw new HttpException('Usuario no autenticado', HttpStatus.UNAUTHORIZED);
+
+    if (!body.email) body.email = user.userInfo.id_user
+    try {
+      const pedidosXuser = await this.pedidoService.obtenerPedidoXusuario({ email: body.email })
+
+      return new ResponseBody<any>(true, 200, pedidosXuser);
+    } catch (error) {
+      this.handleException(error);
+    }
+  }
+
+  @Get()
+  @HttpCode(HttpStatus.OK)
+  @UseGuards(PermissionsGuard)
+  @Permissions('Lectura')
+  @UsePipes(new ValidationPipe({ whitelist: true, transform: true, exceptionFactory: (errors) => {
+    const mensajes = errors.map(err => ({
+      campo: err.property,
+      mensaje: err.constraints ? Object.values(err.constraints).join(', ') : ''
+    }));
+    return new HttpException(new ResponseBody(false, HttpStatus.BAD_REQUEST, mensajes), HttpStatus.BAD_REQUEST);
+  }}))
+  async obtenerPedidos(@Body() body: ObtenerPedidosDto): Promise<ResponseBody<any>> {
+    try {
+      const pedidos = body.id_pedido
+        ? await this.pedidoService.obtenerPedidoXid({ id_pedido: body.id_pedido })
+        : await this.pedidoService.obtenerPedidos();
+
+      return new ResponseBody<any>(true, 200, pedidos);
+    } catch (error) {
+      this.handleException(error);
+    }
+  }
+
+  @Put()
+  @HttpCode(HttpStatus.OK)
+  @UseGuards(PermissionsGuard)
+  @Permissions('Actualizacion')
+  @UsePipes(new ValidationPipe({ whitelist: true, transform: true, exceptionFactory: (errors) => {
+    const mensajes = errors.map(err => ({
+      campo: err.property,
+      mensaje: err.constraints ? Object.values(err.constraints).join(', ') : ''
+    }));
+    return new HttpException(new ResponseBody(false, HttpStatus.BAD_REQUEST, mensajes), HttpStatus.BAD_REQUEST);
+  }}))
+  async actualizarPedido(@Body() body: ActualizarPedidoDto): Promise<ResponseBody<string>> {
+    if (!body.descripcion && !body.fecha && !body.id_usuario && !body.id_estado) {
+      throw new HttpException(
+        new ResponseBody(false, HttpStatus.BAD_REQUEST, "Debe proporcionar al menos un campo para actualizar."),
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    if (!body.id_pedido) {
+      throw new HttpException(
+        new ResponseBody(false, HttpStatus.BAD_REQUEST, "Debe proporcionar un id para actualizar."),
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    try {
+      await this.pedidoService.upPedido({ id_pedido: body.id_pedido, ...body });
+      return new ResponseBody(true, HttpStatus.OK, "Pedido actualizado exitosamente.");
+    } catch (error) {
+      this.handleException(error);
+    }
+  }
+
+  @Delete()
+  @UseGuards(PermissionsGuard)
+  @Permissions('Elimina')
+  @UsePipes(new ValidationPipe({ whitelist: true, transform: true, exceptionFactory: (errors) => {
+    const mensajes = errors.map(err => ({
+      campo: err.property,
+      mensaje: err.constraints ? Object.values(err.constraints).join(', ') : ''
+    }));
+    return new HttpException(new ResponseBody(false, HttpStatus.BAD_REQUEST, mensajes), HttpStatus.BAD_REQUEST);
+  }}))
+
+  async delPedido(@Body() eliminarPedidoDto: EliminarPedidoDto): Promise<ResponseBody<string>> {
+    try {
+      await this.pedidoService.delPedido({ id_pedido: eliminarPedidoDto.id_pedido });
+      return new ResponseBody(true, 201, "Se ha eliminado el pedido exitosamente");
+    } catch (error) {
+      this.handleException(error);
+    }
+  }
+
+  /**
+   * 📌 Manejo centralizado de errores
+   */
+  private handleException(error: any): never {
+    if (typeof error === 'object' && error !== null && 'status_cod' in error && 'data' in error) {
+      const statusCode = typeof error.status_cod === 'number' ? error.status_cod : HttpStatus.INTERNAL_SERVER_ERROR;
+      const data = typeof error.data === 'string' ? error.data : 'Error desconocido';
+      throw new HttpException(new ResponseBody(false, statusCode, data), statusCode);
+    }
+    throw new HttpException(new ResponseBody(false, HttpStatus.INTERNAL_SERVER_ERROR, 'Error interno del servidor'), HttpStatus.INTERNAL_SERVER_ERROR);
+  }
+}
+
+===== ./src/interfaces/api/pedidos/pedido.module.ts =====
+import { Module } from '@nestjs/common';
+import { PedidoService } from '@core/pedidos/pedidoService';
+import { PedidoController } from './pedidoController';
+
+import  PedidosAdapter  from '../../db/pedidoAdapter';
+import { PedidosPortToken } from './pedido-port.token';
+
+@Module({
+  controllers: [PedidoController],
+  providers: [
+    PedidoService,
+    {
+      provide: PedidosPortToken, 
+      useClass: PedidosAdapter,   
+    },
+  ],
+  exports: [PedidoService],
+})
+export class PedidoModule {}
+
+===== ./src/interfaces/api/pedidos/dtos/obtenerPedido.dto.ts =====
+import { IsOptional, IsNumber } from 'class-validator';
+
+export class ObtenerPedidosDto {
+  @IsOptional({ message: 'El ID del pedido es obligatorio' })
+  @IsNumber({}, { message: 'Debe ser un número' })
+  readonly id_pedido!: number;
+}
+
+===== ./src/interfaces/api/pedidos/dtos/crearPedido.dto.ts =====
+import { IsOptional, IsNotEmpty, IsNumber, IsString, IsDate } from 'class-validator';
+import { Type } from 'class-transformer';
+
+export class CrearPedidoDto {
+  @IsNotEmpty({ message: 'La descripción es obligatoria' })
+  @IsString({ message: 'Debe ser un texto válido' })
+  readonly descripcion!: string;
+
+  @IsNotEmpty({ message: 'La fecha es obligatoria' })
+  @Type(() => Date)  // Convierte el string en un objeto Date
+  @IsDate({ message: 'Debe ser una fecha válida' })
+  readonly fecha!: Date;
+
+  @IsOptional({ message: 'El usuario es obligatorio' })
+  @IsNumber({}, { message: 'Debe ser un número' })
+  readonly id_usuario!: number;
+
+  @IsOptional({ message: 'El estado es obligatorio' })
+  @IsNumber({}, { message: 'Debe ser un número' })
+  readonly id_estado!: number;
+}
+
+===== ./src/interfaces/api/pedidos/dtos/actualizarPedido.dto.ts =====
+import { IsOptional, IsNumber, IsString, IsDate, IsEmail } from 'class-validator';
+
+export class ActualizarPedidoDto {
+  @IsOptional()
+  @IsNumber({}, { message: 'Debe ser un número' })
+  readonly id_pedido?: number;
+
+  @IsOptional()
+  @IsString({ message: 'Debe ser un texto válido' })
+  readonly descripcion?: string;
+
+  @IsOptional()
+  @IsDate({ message: 'Debe ser una fecha válida' })
+  readonly fecha?: Date;
+
+  @IsOptional()
+  @IsNumber({}, { message: 'Debe ser un número' })
+  readonly id_usuario?: number;
+
+  @IsOptional()
+  @IsNumber({}, { message: 'Debe ser un número' })
+  readonly id_estado?: number;
+
+  @IsOptional()
+  @IsEmail({}, { message: 'Debe ser un correo electrónico válido' })
+  readonly email?: string;
+}
+
+===== ./src/interfaces/api/pedidos/dtos/eliminarPedido.dto.ts =====
+import { IsNotEmpty, IsNumber } from 'class-validator';
+
+export class EliminarPedidoDto {
+  @IsNotEmpty({ message: 'El ID del pedido es obligatorio' })
+  @IsNumber({}, { message: 'Debe ser un número' })
+  readonly id_pedido!: number;
+}
+
+===== ./src/interfaces/api/pedidos/dtos/listarPedidosUsuario.dto.ts =====
+import { IsOptional, IsEmail } from 'class-validator';
+
+export class ListarPedidosUsuarioDto {
+  @IsOptional({ message: 'El correo del usuario es obligatorio' })
+  @IsEmail({}, { message: 'Debe ser un correo válido' })
+  email!: string;
+}
+
+===== ./src/interfaces/api/utils/validaciones.ts =====
+
+import { ResponseBody } from '../models/ResponseBody';  
+import { HttpException } from '@nestjs/common/exceptions/http.exception';
+import { HttpStatus } from '@nestjs/common/enums/http-status.enum';
+
+export const validarBlank = (valor: any, nombre: string): void => {
+  if (!valor) {
+    throw new HttpException(`No se ha proporcionado ${nombre}`, HttpStatus.BAD_REQUEST);
+  }
+};
+
+//metodos para validar si existe y otros
+export const validarExistente = (valor: string, nombre: string): { ok: boolean, data?: string } => {
+  if (valor === '23505') return { ok: false, data: `${nombre} ya existe en la base de datos` }
+  return { ok: true };
+};
+
+export const validarNoExistente = (valor: string, nombre: string | number) => {
+  if (valor === '23503') return {
+      ok: false,
+      status_cod: 400,
+      data: `${nombre} no existe en la base de datos`
+    };
+  return { ok: true };
+};
+
+
+===== ./src/interfaces/api/auth/dtos/auth.dto.ts =====
+import { IsEmail, IsNotEmpty, IsString } from 'class-validator';
+
+export class AuthDto {
+  @IsEmail({}, { message: 'El correo electrónico no es válido' })
+    @IsNotEmpty({ message: 'El correo electrónico es obligatorio' })
+    email!: string;
+
+  @IsString({ message: 'La contraseña debe ser un texto' })
+    @IsNotEmpty({ message: 'La contraseña es obligatoria' })
+    enpass!: string;
+}
+
+===== ./src/interfaces/api/auth/auth-port.token.ts =====
+export const AuthPort = 'AuthPort';
+===== ./src/interfaces/api/auth/authController.ts =====
+import { Controller, Post, Body, HttpException, HttpStatus } from '@nestjs/common';
+import AuthService  from '@core/auth/authService';
+import { AuthDto } from './dtos/auth.dto';
+import { ResponseBody } from '../models/ResponseBody';
+
+@Controller('auth')
+export class AuthController {
+  constructor(private readonly authService: AuthService) {}
+
+  @Post('login')
+  async login(@Body() body: AuthDto): Promise<ResponseBody<any>> {
+    const { email, enpass: password } = body;
+
+    if (!email || !password) throw new HttpException(new ResponseBody(false, HttpStatus.BAD_REQUEST, "Email y contraseña son obligatorios"), HttpStatus.BAD_REQUEST);
+
+    try {
+      const auth = await this.authService.loginUser({ email, password });
+      return new ResponseBody(auth.ok, auth.statusCode, auth.result);
+    } catch (error) {
+      if (typeof error === 'object' && error !== null && 'status_cod' in error && 'data' in error) {
+        const err = error as { status_cod: unknown; data: unknown };
+        const statusCode = typeof err.status_cod === 'number' ? err.status_cod : HttpStatus.INTERNAL_SERVER_ERROR;
+        const data = typeof err.data === 'string' ? err.data : 'Error desconocido';
+
+        throw new HttpException(new ResponseBody(false, statusCode, data), statusCode);
+      }
+
+      throw new HttpException(new ResponseBody(false, HttpStatus.INTERNAL_SERVER_ERROR, 'Error interno del servidor'), HttpStatus.INTERNAL_SERVER_ERROR);
+    }
+  }
+}
+
+===== ./src/interfaces/api/auth/auth.module.ts =====
+import { Module } from '@nestjs/common';
+import AuthService from '@core/auth/authService';
+import { AuthController } from './authController';
+
+import  AuthAdapter  from '../../db/authAdapter';
+import { AuthPort } from './auth-port.token';
+
+@Module({
+  controllers: [AuthController],
+  providers: [
+    AuthService,
+    {
+      provide: AuthPort, 
+      useClass: AuthAdapter,   
+    },
+  ],
+  exports: [AuthService],
+})
+export class AuthModule {}
+
+===== ./src/interfaces/api/usuarios/dtos/eliminarUsuario.dto.ts =====
+import { IsEmail } from 'class-validator';
+
+export class EliminarUsuarioDto {
+  @IsEmail()
+    email!: string;
+}
+
+===== ./src/interfaces/api/usuarios/dtos/obtenerUsuario.dto.ts =====
+import { IsOptional, IsString } from 'class-validator';
+
+export class ObtenerUsuariosDto {
+  @IsOptional()
+  @IsString()
+  email?: string;
+}
+
+===== ./src/interfaces/api/usuarios/dtos/actualizarUsuario.dto.ts =====
+import { IsString, IsEmail, IsOptional, IsInt } from 'class-validator';
+
+export class ActualizarUsuarioDto {
+  @IsEmail()
+  email!: string;
+
+  @IsOptional()
+  @IsString()
+  nombres?: string;
+
+  @IsOptional()
+  @IsString()
+  pass?: string;
+
+  @IsOptional()
+  @IsString()
+  id_rol?: string;
+
+  @IsOptional()
+  @IsInt()
+  estado?: number;
+}
+
+===== ./src/interfaces/api/usuarios/dtos/crearUsuario.dto.ts =====
+import { IsEmail, IsNotEmpty, IsNumber, IsString, MinLength } from 'class-validator';
+
+export class CrearUsuarioDto {
+    @IsNotEmpty({ message: 'El nombre es obligatorio' })
+    @IsString()
+    readonly nombres!: string
+  
+    @IsNotEmpty({ message: 'El email es obligatorio' })
+    @IsEmail({}, { message: 'Debe ser un email válido' })
+    readonly email!: string
+  
+    @IsNotEmpty({ message: 'La contraseña es obligatoria' })
+    @MinLength(6, { message: 'La contraseña debe tener al menos 6 caracteres' })
+    readonly pass!: string
+  
+    @IsNumber({}, { message: 'Debe ser un número' })
+    readonly id_rol!: number
+  }
+
+
+===== ./src/interfaces/api/usuarios/usuario.module.ts =====
+import { Module } from '@nestjs/common';
+import { UsuarioService } from '@core/usuarios/usuarioService';
+import { UsuarioController } from './usuarioController';
+
+import  UsuariosAdapter  from '../../db/usuarioAdapter';
+import { UsuariosPortToken } from './usuario-port.token';
+
+@Module({
+  controllers: [UsuarioController],
+  providers: [
+    UsuarioService,
+    {
+      provide: UsuariosPortToken, 
+      useClass: UsuariosAdapter,   
+    },
+  ],
+  exports: [UsuarioService],
+})
+export class UsuarioModule {}
+
+===== ./src/interfaces/api/usuarios/usuario-port.token.ts =====
+export const UsuariosPortToken = 'UsuariosPort';
+===== ./src/interfaces/api/usuarios/usuarioController.ts =====
+import { 
+  Controller, Post, Body, HttpException, HttpStatus, HttpCode, 
+  UsePipes, ValidationPipe, Get, Put, Delete, UseGuards, Req 
+} from '@nestjs/common';
+import { UsuarioService } from '@core/usuarios/usuarioService';
+import { ResponseBody } from '../models/ResponseBody';
+import { CrearUsuarioDto } from './dtos/crearUsuario.dto';
+import { ObtenerUsuariosDto } from './dtos/obtenerUsuario.dto';
+import { ActualizarUsuarioDto } from './dtos/actualizarUsuario.dto';
+import { EliminarUsuarioDto } from './dtos/eliminarUsuario.dto';
+import { AuthGuard } from '@core/auth/guards/auth.guard';
+import { PermissionsGuard } from '@core/auth/guards/permissions.guard';
+import { Permissions } from '@core/auth/decorators/permissions.decorator';
+
+@Controller('usuarios')
+@UseGuards(AuthGuard) // Todas las rutas requieren autenticación
+export class UsuarioController {
+  constructor(private readonly usuarioService: UsuarioService) {}
+
+  @Post()
+  @HttpCode(HttpStatus.CREATED)
+  @UseGuards(PermissionsGuard)
+  @Permissions('Escritura')
+  @UsePipes(new ValidationPipe({ whitelist: true, transform: true, exceptionFactory: (errors) => {
+    const mensajes = errors.map(err => ({
+      campo: err.property,
+      mensaje: err.constraints ? Object.values(err.constraints).join(', ') : ''
+    }));
+    return new HttpException(new ResponseBody(false, HttpStatus.BAD_REQUEST, mensajes), HttpStatus.BAD_REQUEST);
+  }}))
+  async crearUsuario(@Body() body: CrearUsuarioDto): Promise<ResponseBody<string>> {
+    try {
+      await this.usuarioService.crearUsuario(body);
+      return new ResponseBody<string>(true, 201, "Se ha creado el usuario exitosamente");
+    } catch (error) {
+      this.handleException(error);
+    }
+  }
+
+  @Get()
+  @HttpCode(HttpStatus.OK)
+  @UseGuards(PermissionsGuard)
+  @Permissions('Lectura')
+  @UsePipes(new ValidationPipe({ whitelist: true, transform: true, exceptionFactory: (errors) => {
+    const mensajes = errors.map(err => ({
+      campo: err.property,
+      mensaje: err.constraints ? Object.values(err.constraints).join(', ') : ''
+    }));
+    return new HttpException(new ResponseBody(false, HttpStatus.BAD_REQUEST, mensajes), HttpStatus.BAD_REQUEST);
+  }}))
+  async obtenerUsuarios(@Body() body: ObtenerUsuariosDto): Promise<ResponseBody<any>> {
+    try {
+      const usuarios = body.email
+        ? await this.usuarioService.obtenerUsuarioXid({ email: body.email })
+        : await this.usuarioService.obtenerUsuarios();
+
+      return new ResponseBody<any>(true, 200, usuarios);
+    } catch (error) {
+      this.handleException(error);
+    }
+  }
+
+  @Put()
+  @HttpCode(HttpStatus.OK)
+  @UseGuards(PermissionsGuard)
+  @Permissions('Actualizacion')
+  @UsePipes(new ValidationPipe({ whitelist: true, transform: true, exceptionFactory: (errors) => {
+    const mensajes = errors.map(err => ({
+      campo: err.property,
+      mensaje: err.constraints ? Object.values(err.constraints).join(', ') : ''
+    }));
+    return new HttpException(new ResponseBody(false, HttpStatus.BAD_REQUEST, mensajes), HttpStatus.BAD_REQUEST);
+  }}))
+  async actualizarUsuario(@Body() body: ActualizarUsuarioDto): Promise<ResponseBody<string>> {
+    if (!body.email && !body.nombres && !body.pass && !body.estado && !body.id_rol) {
+      throw new HttpException(
+        new ResponseBody(false, HttpStatus.BAD_REQUEST, "Debe proporcionar al menos un campo para actualizar."),
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    try {
+      await this.usuarioService.upUsuario(body);
+      return new ResponseBody(true, HttpStatus.OK, "Usuario actualizado exitosamente.");
+    } catch (error) {
+      this.handleException(error);
+    }
+  }
+
+  @Delete()
+  @UseGuards(PermissionsGuard)
+  @Permissions('Elimina')
+  @UsePipes(new ValidationPipe({ whitelist: true, transform: true, exceptionFactory: (errors) => {
+    const mensajes = errors.map(err => ({
+      campo: err.property,
+      mensaje: err.constraints ? Object.values(err.constraints).join(', ') : ''
+    }));
+    return new HttpException(new ResponseBody(false, HttpStatus.BAD_REQUEST, mensajes), HttpStatus.BAD_REQUEST);
+  }}))
+
+  async delUsuario(@Body() eliminarUsuarioDto: EliminarUsuarioDto): Promise<ResponseBody<string>> {
+    try {
+      await this.usuarioService.delUsuario({ email: eliminarUsuarioDto.email });
+      return new ResponseBody(true, 201, "Se ha eliminado el usuario exitosamente");
+    } catch (error) {
+      this.handleException(error);
+    }
+  }
+
+  /**
+   * ✅ Métodos protegidos con roles específicos
+   */
+
+  @Get('perfil')
+  async getPerfil(@Req() request: any) {
+    return new ResponseBody(true, 200, { mensaje: 'Usuario autenticado', usuario: request.user });
+  }
+
+  /**
+   * 📌 Manejo centralizado de errores
+   */
+  private handleException(error: any): never {
+    if (typeof error === 'object' && error !== null && 'status_cod' in error && 'data' in error) {
+      const statusCode = typeof error.status_cod === 'number' ? error.status_cod : HttpStatus.INTERNAL_SERVER_ERROR;
+      const data = typeof error.data === 'string' ? error.data : 'Error desconocido';
+      throw new HttpException(new ResponseBody(false, statusCode, data), statusCode);
+    }
+    throw new HttpException(new ResponseBody(false, HttpStatus.INTERNAL_SERVER_ERROR, 'Error interno del servidor'), HttpStatus.INTERNAL_SERVER_ERROR);
+  }
+}
+
+===== ./src/interfaces/api/models/ResponseBody.ts =====
+export class ResponseBody<T> {
+    public ok: boolean;
+    public statusCode: number;
+    public result: T;
+
+    constructor(ok: boolean, statusCode: number, result: T) {
+        this.ok = ok;
+        this.statusCode = statusCode;
+        this.result = result;
+    }
+}
+
+===== ./src/interfaces/db/authAdapter.ts =====
+import { PrismaClient } from '@prisma/client';
+import AuthPort from '@core/auth/authPort';
+import { validarExistente } from '../api/utils/validaciones';
+
+const prisma = new PrismaClient();
+
+class AuthAdapter implements AuthPort {
+
+  async retrieveUser(authData: { email: string }) {
+    try {
+      const usuario = await prisma.usuario.findUnique({
+        where: { email: authData.email.toLowerCase() },
+        select: {
+          email: true,
+          nombre: true,
+          passwd: true,
+          id_rol: true,
+          rol: { 
+            select: {
+              nombre: true,
+              rolXPermiso: {
+                select: {
+                  permiso: { select: { nombre: true } }
+                }
+              }
+            }
+          }
+        },
+      });
+      if (!usuario) return null;
+
+      return {
+        id_user: usuario.email,
+        usuario: usuario.nombre,
+        password: usuario.passwd,
+        id_rol: usuario.id_rol,
+        rol: usuario.rol?.nombre || null,
+        permisos: usuario.rol?.rolXPermiso.map(rp => rp.permiso.nombre) || []
+      };
+
+    } catch (error: any) {
+      const validacion = validarExistente(error.code, authData.email.toString());
+      if (!validacion.ok) {
+        throw {
+          ok: validacion.ok,
+          status_cod: 409,
+          data: validacion.data,
+        };
+      }
+      throw {
+        ok: false,
+        status_cod: 400,
+        data: "Ocurrió un error consultando el auth",
+      };
+    }
+  }
+
+}
+
+export default AuthAdapter;
+
+===== ./src/interfaces/db/pedidoAdapter.ts =====
+import PedidosPort from '@core/pedidos/pedidoPort';
+import { PrismaClient } from '@prisma/client';
+import { validarExistente, validarNoExistente } from '../api/utils/validaciones';
+import { Injectable } from '@nestjs/common';
+
+const prisma = new PrismaClient();
+
+@Injectable()
+export default class PedidosAdapter implements PedidosPort {
+
+  async crearPedidos(pedidoData: {
+    descripcion: string;
+    fecha: Date;
+    email: string;
+    estado?: number | string;
+  }) {
+    try {
+      const estado = await prisma.estado.findUnique({
+        where: { nombre: 'pendiente' },
+        select: { id: true }
+      });
+
+      if (!estado) {
+        throw {
+          ok: false,
+          status_cod: 409,
+          data: "No se encontró el estado"
+        };
+      }
+
+      const usuario = await prisma.usuario.findUnique({
+        where: { email: pedidoData.email },
+        select: { id: true }
+      });
+
+
+      if (!usuario) {
+        throw {
+          ok: false,
+          status_cod: 409,
+          data: "No se encontró el usuario"
+        };
+      }
+      const nuevoPedido = await prisma.pedido.create({
+        data: {
+          descripcion: pedidoData.descripcion,
+          fecha: pedidoData.fecha,
+          id_estado: estado.id,
+          id_usuario: usuario.id
+        },
+        select: { id: true, descripcion: true, fecha: true, id_usuario: true }
+      });
+
+      return nuevoPedido;
+    } catch (error: any) {
+      console.log(error);
+      const validacion = validarExistente(error.code, pedidoData.email);
+      if (!validacion.ok) {
+        throw {
+          ok: false,
+          status_cod: 409,
+          data: validacion.data
+        };
+      }
+
+      const resultado = error.meta?.target?.[0] || "valor";
+      const valNoExistente = validarNoExistente(error.code, `El ${resultado} asignado`);
+
+      if (!valNoExistente.ok) {
+        throw {
+          ok: false,
+          status_cod: 409,
+          data: valNoExistente.data
+        };
+      }
+
+      throw {
+        ok: false,
+        status_cod: 400,
+        data: "Ocurrió un error consultando el pedido"
+      };
+    }
+  }
+
+  async obtenerPedidos() {
+    try {
+      const pedidos = await prisma.pedido.findMany({
+        select: {
+          id: true,
+          descripcion: true,
+          fecha: true,
+          usuario: {
+            select: {
+              email: true,
+              nombre: true
+            }
+          },
+          estado: {
+            select: { nombre: true }
+          }
+        }
+      });
+
+      if (!pedidos.length) {
+        throw {
+          ok: false,
+          status_cod: 404,
+          data: "No se encontraron pedidos"
+        };
+      }
+
+      return pedidos.map(pedido => ({
+        id_pedido: pedido.id,
+        descripcion: pedido.descripcion,
+        fecha: pedido.fecha,
+        email: pedido.usuario.email,
+        nombre_usuario: pedido.usuario.nombre,
+        estado_pedido: pedido.estado.nombre
+      }));
+
+    } catch (error: any) {
+      throw {
+        ok: false,
+        status_cod: 400,
+        data: error.message || "Ocurrió un error consultando los pedidos"
+      };
+    }
+  }
+
+
+  async obtenerPedidosXid(pedidoData: { id_pedido: string | number; }) {
+    try {
+      const pedido = await prisma.pedido.findUnique({
+        where: { id: Number(pedidoData.id_pedido) },
+        select: {
+          id: true,
+          descripcion: true,
+          fecha: true,
+          usuario: {
+            select: {
+              email: true,
+              nombre: true
+            }
+          },
+          estado: {
+            select: { nombre: true }
+          }
+        }
+      });
+
+      if (!pedido) {
+        throw {
+          ok: false,
+          status_cod: 404,
+          data: "El pedido solicitado no existe en la base de datos",
+        };
+      }
+
+      return {
+        id_pedido: pedido.id,
+        descripcion: pedido.descripcion,
+        fecha: pedido.fecha,
+        email: pedido.usuario.email,
+        nombre_usuario: pedido.usuario.nombre,
+        estado_pedido: pedido.estado.nombre
+      };
+
+    } catch (error: any) {
+      throw {
+        ok: false,
+        status_cod: 400,
+        data: error.message || "Ocurrió un error consultando el pedido",
+      };
+    }
+  }
+
+
+  async delPedido(pedidoData: { id_pedido: string }) {
+    try {
+      const pedido = await prisma.pedido.delete({
+        where: { id: Number(pedidoData.id_pedido) },
+        select: { id: true, usuario: { select: { email: true } } }
+      });
+
+      return {
+        ok: true,
+        message: "Pedido eliminado correctamente",
+        pedido: {
+          id_pedido: pedido.id,
+          email_usuario: pedido.usuario.email
+        }
+      };
+    } catch (error: any) {
+      if (error.code === "P2025") validarNoExistente(error.code, "El pedido solicitado");
+      throw {
+        ok: false,
+        status_cod: 400,
+        data: error.message || "Ocurrió un error eliminando el pedido",
+      };
+    }
+  }
+
+  async actualizaPedido(pedidoData: {
+    id_pedido: string | number;
+    descripcion?: string;
+    fecha?: Date;
+    id_estado?: number;
+  }) {
+    try {
+      const { id_pedido, ...updates } = pedidoData;
+
+      const pedidoActualizado = await prisma.pedido.update({
+        where: { id: Number(id_pedido) },
+        data: updates,
+        select: {
+          id: true,
+          descripcion: true,
+          fecha: true,
+          estado: { select: { nombre: true } }
+        }
+      });
+      return {
+        ok: true,
+        message: "Pedido actualizado correctamente",
+        pedido: {
+          id_pedido: pedidoActualizado.id,
+          descripcion: pedidoActualizado.descripcion,
+          fecha: pedidoActualizado.fecha,
+          estado: pedidoActualizado.estado.nombre
+        }
+      };
+    } catch (error: any) {
+      if (error.code === "P2025") validarNoExistente(error.code, "El pedido solicitado");
+      throw {
+        ok: false,
+        status_cod: 400,
+        data: error.message || "Ocurrió un error actualizando el pedido",
+      };
+    }
+  }
+
+  async obtenerPedidosXusuario(pedidoData: { email: string | number }): Promise<any> {
+    try {
+        const email = String(pedidoData.email); 
+
+        const pedidos = await prisma.pedido.findMany({
+            where: { usuario: { email } },
+            select: {
+                id: true,
+                descripcion: true,
+                fecha: true,
+                estado: {
+                    select: { nombre: true }
+                }
+            }
+        });
+
+        if (!pedidos.length) {
+            throw {
+                ok: false,
+                status_cod: 404,
+                data: "No se encontraron pedidos para este usuario"
+            };
+        }
+
+        return {
+            ok: true,
+            message: "Pedidos obtenidos correctamente",
+            pedidos: pedidos.map(pedido => ({
+                id_pedido: pedido.id,
+                descripcion: pedido.descripcion,
+                fecha: pedido.fecha,
+                estado_pedido: pedido.estado.nombre
+            }))
+        };
+    } catch (error: any) {
+        throw {
+            ok: false,
+            status_cod: 400,
+            data: error.message || "Ocurrió un error consultando los pedidos"
+        };
+    }
+}
+
+}
+
+===== ./src/interfaces/db/usuarioAdapter.ts =====
+import UsuariosPort from '@core/usuarios/usuarioPort';
+import { Usuario } from '@core/auth/entities/Usuario';
+import { PrismaClient } from '@prisma/client';
+import { validarExistente, validarNoExistente } from '../api/utils/validaciones';
+import { Injectable } from '@nestjs/common';
+
+const prisma = new PrismaClient();
+
+@Injectable()
+export default class UsuariosAdapter implements UsuariosPort {
+
+  async crearUsuarios(usuarioData: { nombres: string; email: string; pass: string; id_rol: number | string }) {
+    try {
+      const estado = await prisma.estado.findUnique({
+        where: { nombre: 'activo' },
+        select: { id: true }
+      });
+
+      if (!estado) {
+        throw {
+          ok: false,
+          status_cod: 409,
+          data: "No se encontró el estado 'activo'"
+        };
+      }
+
+      const user = new Usuario(usuarioData.email, usuarioData.pass);
+
+      const nuevoUsuario = await prisma.usuario.create({
+        data: {
+          nombre: usuarioData.nombres,
+          email: usuarioData.email,
+          passwd: user.getEncryptedPassword(),
+          id_estado: estado.id,
+          id_rol: Number(usuarioData.id_rol)
+        },
+        select: { email: true }
+      });
+
+      return nuevoUsuario;
+    } catch (error: any) {
+      const validacion = validarExistente(error.code, usuarioData.email);
+      if (!validacion.ok) {
+        throw {
+          ok: false,
+          status_cod: 409,
+          data: validacion.data
+        };
+      }
+
+      const resultado = error.meta?.target?.[0] || "valor";
+      const valNoExistente = validarNoExistente(error.code, `El ${resultado} asignado`);
+
+      if (!valNoExistente.ok) {
+        throw {
+          ok: false,
+          status_cod: 409,
+          data: valNoExistente.data
+        };
+      }
+
+      throw {
+        ok: false,
+        status_cod: 400,
+        data: "Ocurrió un error consultando el usuario"
+      };
+    }
+  }
+
+  async obtenerUsuarios() {
+    try {
+      const usuarios = await prisma.usuario.findMany({
+        select: {
+          email: true,
+          nombre: true,
+          estado: {
+            select: { nombre: true }
+          },
+          rol: {
+            select: {
+              nombre: true
+            }
+          }
+        }
+      });
+
+      if (!usuarios.length) {
+        throw {
+          ok: false,
+          status_cod: 404,
+          data: "No se encontraron datos"
+        };
+      }
+
+      return usuarios.map((usuario: { email: any; nombre: any; estado: { nombre: any; }; rol: { nombre: any; }; }) => ({
+        email: usuario.email,
+        nombres: usuario.nombre,
+        estado_usuario: usuario.estado.nombre,
+        rol: usuario.rol.nombre
+      }));
+    } catch (error: any) {
+      throw {
+        ok: false,
+        status_cod: 400,
+        data: error.message || "Ocurrió un error consultando el usuario"
+      };
+    }
+  }
+
+  async obtenerUsuariosXid(usuarioData: { email: string }) {
+    try {
+      const usuario = await prisma.usuario.findUnique({
+        where: { email: usuarioData.email },
+        select: {
+          email: true,
+          nombre: true,
+          estado: {
+            select: { nombre: true }
+          },
+          rol: {
+            select: { nombre: true }
+          }
+        }
+      });
+
+      if (!usuario) {
+        throw {
+          ok: false,
+          status_cod: 409,
+          data: "El usuario solicitado no existe en la base de datos",
+        };
+      }
+
+      return {
+        email: usuario.email,
+        nombre: usuario.nombre,
+        estado_usuario: usuario.estado.nombre,
+        rol: usuario.rol.nombre
+      };
+    } catch (error: any) {
+      throw {
+        ok: false,
+        status_cod: 400,
+        data: error.message || "Ocurrió un error consultando el usuario",
+      };
+    }
+  }
+
+  async delUsuario(usuarioData: { email: string }) {
+    try {
+      const usuario = await prisma.usuario.delete({
+        where: { email: usuarioData.email },
+      });
+
+      return {
+        ok: true,
+        message: "Usuario eliminado correctamente",
+        usuario: usuario.email,
+      };
+    } catch (error: any) {
+      if (error.code === "P2025") {
+        throw {
+          ok: false,
+          status_cod: 409,
+          data: "El usuario solicitado no existe en la base de datos",
+        };
+      }
+      throw {
+        ok: false,
+        status_cod: 400,
+        data: error.message || "Ocurrió un error eliminando el usuario",
+      };
+    }
+  }
+
+
+  async actualizaUsuario(usuarioData: { 
+    email: string; 
+    nombre?: string; 
+    passwd?: string; 
+    id_estado?: number; 
+    id_rol?: number; 
+  }) {
+    try {
+      const { email, ...updates } = usuarioData;
+  
+      const usuarioActualizado = await prisma.usuario.update({
+        where: { email },
+        data: updates,
+      });
+  
+      return {
+        ok: true,
+        message: "Usuario actualizado correctamente",
+        usuario: usuarioActualizado,
+      };
+    } catch (error: any) {
+      if (error.code === "P2025")
+        throw {
+          ok: false,
+          status_cod: 409,
+          data: "El usuario solicitado no existe en la base de datos",
+        };
+      throw {
+        ok: false,
+        status_cod: 400,
+        data: error.message || "Ocurrió un error actualizando el usuario",
+      };
+    }
+  }
+}
+
+
+===== ./src/app.controller.ts =====
+import { Controller, Get } from '@nestjs/common';
+
+@Controller()
+export class AppController {
+
+  @Get()
+  getHello(): string {
+    return 'Hello World!';
+  }
+}
+
+===== ./src/bd_backup/ajustar_secuencias.sql =====
+DO $$ 
+DECLARE 
+    modelo TEXT;
+    secuencia TEXT;
+BEGIN
+    -- Iterar sobre todas las tablas que tienen una columna 'id'
+    FOR modelo IN 
+        SELECT table_name 
+        FROM information_schema.tables 
+        WHERE table_schema = 'public' 
+        AND table_name IN ('estado', 'pedidos', 'permiso', 'rol', 'usuarios') -- Modelos de Prisma
+    LOOP
+        -- Obtener el nombre de la secuencia asociada a la columna 'id' de cada tabla
+        SELECT pg_get_serial_sequence(modelo, 'id') INTO secuencia;
+
+        -- Si existe una secuencia, ajustar el valor al máximo id existente
+        IF secuencia IS NOT NULL THEN
+            EXECUTE format('
+                SELECT setval(%L, COALESCE((SELECT MAX(id) FROM %I), 1), false);
+            ', secuencia, modelo);
+        END IF;
+    END LOOP;
+END $$;
+
+===== ./src/lib/nats.ts =====
+import { connect, NatsConnection, JSONCodec, Subscription } from 'nats';
+
+class NatsService {
+  private nc: NatsConnection | null = null;
+  private readonly servers: string = 'nats://nats_server:4222';
+  private readonly codec = JSONCodec();
+
+  async connect(): Promise<NatsConnection> {
+    if (!this.nc) {
+      try {
+        this.nc = await connect({ servers: this.servers });
+
+        // Manejo de eventos de conexión
+        this.nc.closed().then((err) => {
+          this.nc = null;
+        });
+      } catch (error) {
+        throw error;
+      }
+    }
+    return this.nc;
+  }
+
+  async publish<T>(subject: string, message: T): Promise<void> {
+    const nc = await this.connect();
+    nc.publish(subject, this.codec.encode(message));
+  }
+
+  async request<T, R>(subject: string, message: T, timeout = 2000): Promise<R> {
+    const nc = await this.connect();
+    const response = await nc.request(subject, this.codec.encode(message), { timeout });
+    return this.codec.decode(response.data) as R;
+  }
+
+  async subscribe<T>(subject: string, callback: (data: T) => void): Promise<Subscription> {
+    const nc = await this.connect();
+    const sub = nc.subscribe(subject);
+    
+    (async () => {
+      for await (const msg of sub) {
+        callback(this.codec.decode(msg.data) as T);
+      }
+    })();
+
+    return sub;
+  }
+}
+
+export const natsService = new NatsService();
+
+===== ./src/index.ts =====
+import { Logger } from '@nestjs/common';
+import createApp from './app';
+import config from '@/config';
+
+const port = config.port || 3000;
+
+async function bootstrap() {
+  const app = await createApp;
+  await app.listen(port);
+  Logger.log(`🚀 Server is running on http://localhost:${port}`);
+}
+
+bootstrap();
+
+===== ./src/config.ts =====
+import { config as dotenvConfig } from 'dotenv'; // Importa la función 'config' de dotenv
+
+dotenvConfig(); // Ejecuta la carga de variables de entorno
+
+export default {
+  // Server Config
+  port: process.env.PORT || 3000,
+  env: process.env.env || 'Dev',
+  // env: process.env.env || 'prod',
+
+  // DBConn
+  UserDB: process.env.UserDB,
+  PasswordBD: process.env.PasswordDB,
+  ServerDB: process.env.ServerDB,
+  Database: process.env.Database,
+  PortDB: process.env.PortDB,
+
+  // Auth
+  JWT_SECRETO: process.env.JWT_SECRETO,
+  SALT: process.env.JWT_SALT,
+  JWT_TIEMPO_EXPIRA: process.env.JWT_TIEMPO_EXPIRA || 3600 || "1h",
+};
+
+===== ./.gitignore =====
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+lerna-debug.log*
+.pnpm-debug.log*
+
+# Diagnostic reports (https://nodejs.org/api/report.html)
+report.[0-9]*.[0-9]*.[0-9]*.[0-9]*.json
+
+# Runtime data
+pids
+*.pid
+*.seed
+*.pid.lock
+
+# Directory for instrumented libs generated by jscoverage/JSCover
+lib-cov
+
+# Coverage directory used by tools like istanbul
+coverage
+*.lcov
+
+# nyc test coverage
+.nyc_output
+
+# Grunt intermediate storage (https://gruntjs.com/creating-plugins#storing-task-files)
+.grunt
+
+# Bower dependency directory (https://bower.io/)
+bower_components
+
+# node-waf configuration
+.lock-wscript
+
+# Compiled binary addons (https://nodejs.org/api/addons.html)
+build/Release
+
+# Dependency directories
+node_modules/
+jspm_packages/
+
+# lock
+package-lock.json
+
+# Snowpack dependency directory (https://snowpack.dev/)
+web_modules/
+
+# TypeScript cache
+*.tsbuildinfo
+
+# Optional npm cache directory
+.npm
+
+# Optional eslint cache
+.eslintcache
+
+# Optional stylelint cache
+.stylelintcache
+
+# Microbundle cache
+.rpt2_cache/
+.rts2_cache_cjs/
+.rts2_cache_es/
+.rts2_cache_umd/
+
+# Optional REPL history
+.node_repl_history
+
+# Output of 'npm pack'
+*.tgz
+
+# Yarn Integrity file
+.yarn-integrity
+
+# dotenv environment variable files
+.env
+.env.development.local
+.env.test.local
+.env.production.local
+.env.local
+
+# parcel-bundler cache (https://parceljs.org/)
+.cache
+.parcel-cache
+
+# Next.js build output
+.next
+out
+
+# Nuxt.js build / generate output
+.nuxt
+dist
+
+# Gatsby files
+.cache/
+# Comment in the public line in if your project uses Gatsby and not Next.js
+# https://nextjs.org/blog/next-9-1#public-directory-support
+# public
+
+# vuepress build output
+.vuepress/dist
+
+# vuepress v2.x temp and cache directory
+.temp
+.cache
+
+# Docusaurus cache and generated files
+.docusaurus
+
+# Serverless directories
+.serverless/
+
+# FuseBox cache
+.fusebox/
+
+# DynamoDB Local files
+.dynamodb/
+
+# TernJS port file
+.tern-port
+
+# Stores VSCode versions used for testing VSCode extensions
+.vscode-test
+
+# yarn v2
+.yarn/cache
+.yarn/unplugged
+.yarn/build-state.yml
+.yarn/install-state.gz
+.pnp.*
+
+
+temp
+
+node_modules
+dist-ssr
+*.local
+
+# Editor directories and files
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+===== ./package.json =====
+{
+  "name": "inventario-backend",
+  "version": "1.0.0",
+  "description": "Backend para mims",
+  "main": "./src/index.ts",
+  "scripts": {
+    "dev": "npm-run-all --parallel gen server docs",
+    "server": "nodemon ./src/index.ts",
+    "docs": "aglio -i ./api-docs.apib -s --header 'Authorization' --prefix /api",
+    "merge": "node prisma/mergeModels.js",
+    "migrate": "npm run merge && npx prisma migrate dev --name init",
+    "gen": "npx prisma generate",
+    "test": "jest --coverage",
+    "test:watch": "jest --watch"
+  },
+  "keywords": [
+    "mims"
+  ],
+  "author": "Martin Ciro",
+  "license": "ISC",
+  "jest": {
+    "moduleFileExtensions": [
+      "js",
+      "json",
+      "ts"
+    ],
+    "testEnvironment": "node",
+    "transform": {
+      "^.+\\.ts$": "ts-jest"
+    },
+    "testMatch": [
+      "**/?(*.)+(spec|test).[jt]s?(x)"
+    ]
+  },
+  "dependencies": {
+    "@nestjs/common": "^11.0.10",
+    "@nestjs/core": "^11.0.10",
+    "@nestjs/platform-express": "^11.0.10",
+    "@nestjs/platform-fastify": "^11.0.10",
+    "@nestjs/serve-static": "^5.0.3",
+    "@prisma/client": "^6.4.1",
+    "@types/jsonwebtoken": "^9.0.8",
+    "axios": "^1.4.0",
+    "bcrypt": "^5.1.1",
+    "bcryptjs": "^2.4.3",
+    "class-transformer": "^0.5.1",
+    "class-validator": "^0.14.1",
+    "cors": "^2.8.5",
+    "dotenv": "^16.0.3",
+    "express-static": "^1.2.6",
+    "jsonwebtoken": "^9.0.2",
+    "nats": "^2.29.2",
+    "pg": "^8.11.0",
+    "reflect-metadata": "^0.2.2",
+    "rxjs": "^7.8.2",
+    "uuid": "^9.0.0",
+    "xlsx": "^0.18.5"
+  },
+  "devDependencies": {
+    "@nestjs/testing": "^11.0.11",
+    "@types/bcryptjs": "^2.4.6",
+    "@types/cors": "^2.8.17",
+    "@types/jest": "^29.5.14",
+    "@types/node": "^22.13.2",
+    "@types/pg": "^8.11.11",
+    "aglio": "^2.3.0",
+    "jest": "^29.7.0",
+    "nodemon": "^3.0.1",
+    "npm-run-all": "^4.1.5",
+    "prisma": "^6.4.1",
+    "ts-jest": "^29.2.6",
+    "ts-node": "^10.9.2",
+    "typescript": "^5.7.3"
+  }
+}
+
+===== ./tsconfig.json =====
+{
+  "compilerOptions": {
+    "target": "ES6",
+    "module": "CommonJS",
+    "moduleResolution": "Node",
+    "experimentalDecorators": true,
+    "emitDecoratorMetadata": true,
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    "outDir": "./dist",
+    "rootDir": "./src",
+    "baseUrl": "./",
+    "paths": {
+      "@/*": ["src/*"]
+    }
+  },
+  "include": ["src/**/*.ts"]
+}
+
+===== ./Dockerfile =====
+# Usar la imagen oficial de Node.js como base
+FROM node:18
+
+# Establecer el directorio de trabajo en el contenedor
+WORKDIR /usr/src/app
+
+# Copiar los archivos de la aplicación
+COPY package*.json ./
+
+# Instalar dependencias
+RUN npm install
+
+# Copiar el resto del código de la aplicación
+COPY . .
+
+# Exponer el puerto en el que corre la app
+EXPOSE 4000
+
+# Comando para iniciar la aplicación
+CMD ["npm", "run", "dev"]
+
+===== ./back_nest.txt =====
+
+===== ./api-docs.apib =====
+FORMAT: 1A
+HOST: http://localhost:4000
+
+# API de Pedidos
+
+## Group Autenticación
+
+### Login [/auth/login] [POST]
+
++ **Ingresa tu email y contraseña para obtener un token.**  
+  Luego, usa este token en los endpoints protegidos.
+
+#### Solicitud
+
++ Request (application/json)
+    + Body
+
+        ```json
+        {
+          "email": "s@gmail.com",
+          "enpass": "123456"
+        }
+        ```
+
+#### Respuesta
+
++ Response 200 (application/json)
+    + Body
+
+        ```json
+        {
+          "token": "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI..."
+        }
+        ```
+
+## Group Usuarios
+
+### Crear Usuario [POST /usuarios]
+
++ **Requiere autenticación con el token generado en `/auth/login`**  
++ **Si `id_rol` no se proporciona, se asignará automáticamente el rol de usuario (`id_rol = 1`).**
+
+#### Solicitud
+
++ Request (application/json)
+    + Headers
+
+        ```
+        Authorization: "TOKEN_AQUI"
+        ```
+
+    + Body
+
+        ```json
+        {
+          "nombres": "pepe admin",
+          "email": "s@gmail.com",
+          "pass": "123456",
+          "id_rol": 2
+        }
+        ```
+
+    + Nota: Si `id_rol` no se envía, por defecto será `1`.
+
+#### Respuesta
+
++ Response 201 (application/json)
+    + Body
+
+        ```json
+        {
+          "ok": true,
+          "statusCode": 201,
+          "result": "Se ha creado el usuario exitosamente"
+        }
+        ```
+
+---
+
+### Obtener Perfil de Usuario [GET /usuarios/perfil]
+
++ **Requiere autenticación con el token generado en `/auth/login`**  
++ **Devuelve la información del usuario autenticado.**
+
+#### Solicitud
+
++ Request (application/json)
+    + Headers
+
+        ```
+        Authorization: "TOKEN_AQUI"
+        ```
+
+#### Respuesta
+
++ Response 200 (application/json)
+    + Body
+
+        ```json
+        {
+          "ok": true,
+          "statusCode": 200,
+          "result": {
+            "mensaje": "Usuario autenticado",
+            "usuario": {
+              "userInfo": {
+                "id_user": "pepe@gmail.com",
+                "nombre": "pepe admin",
+                "id_rol": 2
+              },
+              "iat": 1740692820,
+              "exp": 1740696420
+            }
+          }
+        }
+        ```
+
+
+## Group Pedidos  
+
+### Crear Pedido [/pedidos] [POST]
+
++ **Requiere autenticación con el token generado en `/auth/login`**  
+
+#### Solicitud
+
++ Request (application/json)
+    + Headers
+
+        ```
+        Authorization: "TOKEN_AQUI"
+        ```
+
+    + Body
+
+        ```json
+        {
+          "descripcion": "pepe admin",
+          "fecha": "2024-12-01"
+        }
+        ```
+
+#### Respuesta
+
++ Response 201 (application/json)
+    + Body
+
+        ```json
+        {
+          "ok": true,
+          "statusCode": 201,
+          "result": "Se ha creado el pedido exitosamente",
+          "pedido": {
+            "id_pedido": 123,
+            "descripcion": "pepe admin",
+            "fecha": "2024-12-01"
+          }
+        }
+        ```
+
+---
+
+===== ./example =====
+env = Dev
+PORT = 4000
+
+# Secreto de JWT PARA DESARROLLO (EJEMPLO)
+JWT_SECRETO = VGhpcyBpcyBhIHZlcnkgc2VjdXJlIHN0cmluZw==
+
+# Parámetro de semilla del JWT
+JWT_SALT = 8
+
+DATABASE_URL=postgresql://postgres:ciro@psql:5432/bd_mims
+===== ./prisma/schema.prisma =====
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Estado {
+  id          Int       @id @default(autoincrement())
+  nombre      String    @unique
+  descripcion String?
+  pedidos     Pedido[]
+  usuarios    Usuario[]
+}
+
+model Pedido {
+  id          Int      @id @default(autoincrement())
+  descripcion String
+  fecha       DateTime @default(now())
+  id_usuario  Int
+  id_estado   Int
+  estado      Estado   @relation(fields: [id_estado], references: [id])
+  usuario     Usuario  @relation(fields: [id_usuario], references: [id])
+
+  @@map("pedidos")
+}
+
+model Permiso {
+  id          Int           @id @default(autoincrement())
+  nombre      String        @unique
+  descripcion String?
+  rolXPermiso RolXPermiso[]
+}
+
+model Rol {
+  id          Int           @id @default(autoincrement())
+  nombre      String        @unique
+  descripcion String?
+  rolXPermiso RolXPermiso[]
+  usuarios    Usuario[]
+}
+
+model RolXPermiso {
+  id_rol     Int
+  id_permiso Int
+  permiso    Permiso @relation(fields: [id_permiso], references: [id])
+  rol        Rol     @relation(fields: [id_rol], references: [id])
+
+  @@id([id_rol, id_permiso])
+  @@map("rol_x_permiso")
+}
+
+model Usuario {
+  id        Int      @id @default(autoincrement())
+  email     String   @unique @map("email")
+  passwd    String
+  id_rol    Int
+  id_estado Int
+  nombre    String
+  pedidos   Pedido[]
+  estado    Estado   @relation(fields: [id_estado], references: [id])
+  rol       Rol      @relation(fields: [id_rol], references: [id], onUpdate: NoAction)
+
+  @@map("usuarios")
+}
+
+===== ./prisma/mergeModels.js =====
+import fs from "fs";
+import path from "path";
+
+const schemaPath = path.join("prisma", "schema.prisma");
+const modelsDir = path.join("prisma", "models");
+
+const baseSchema = `
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+generator client {
+  provider = "prisma-client-js"
+}
+`;
+
+const modelFiles = fs.readdirSync(modelsDir);
+const modelsContent = modelFiles.map((file) =>
+  fs.readFileSync(path.join(modelsDir, file), "utf-8")
+).join("\n\n");
+
+fs.writeFileSync(schemaPath, baseSchema + "\n\n" + modelsContent);
+
+// Ejecutar `npx prisma generate` para actualizar la base de datos
+===== ./prisma/models/rolXpermiso.prisma =====
+model RolXPermiso {
+  id_rol    Int
+  id_permiso Int
+
+  rol     Rol     @relation(fields: [id_rol], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  permiso Permiso @relation(fields: [id_permiso], references: [id], onDelete: Restrict, onUpdate: Cascade)
+
+  @@id([id_rol, id_permiso])
+  @@map("rol_x_permiso")      
+}
+
+===== ./prisma/models/estado.prisma =====
+model Estado {
+  id          Int     @id @default(autoincrement())  
+  nombre      String  @unique 
+  descripcion String?
+
+  usuarios    Usuario[]
+  pedidos     Pedido[] 
+}
+
+===== ./prisma/models/usuarios.prisma =====
+model Usuario {
+  id        Int    @id @default(autoincrement())
+  nombre    String
+  email    String @unique @map("email")       
+  passwd    String                                 
+  id_rol    Int
+  id_estado Int
+
+  rol    Rol    @relation(fields: [id_rol], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  estado Estado @relation(fields: [id_estado], references: [id])
+
+  pedidos   Pedido[]
+  @@map("usuarios") 
+}
+
+===== ./prisma/models/permiso.prisma =====
+model Permiso {
+  id          Int     @id @default(autoincrement())  
+  nombre      String  @unique  
+  descripcion String? 
+
+  rolXPermiso RolXPermiso[]
+}
+
+===== ./prisma/models/pedido.prisma =====
+model Pedido {
+  id         Int      @id @default(autoincrement())
+  descripcion String
+  fecha      DateTime @default(now())
+  id_usuario Int
+  id_estado  Int
+
+  usuario    Usuario  @relation(fields: [id_usuario], references: [id])
+  estado     Estado   @relation(fields: [id_estado], references: [id])
+
+  @@map("pedidos") 
+}
+===== ./prisma/models/rol.prisma =====
+model Rol {
+  id          Int     @id @default(autoincrement())  
+  nombre      String  @unique  
+  descripcion String?
+
+  usuarios    Usuario[]       
+  rolXPermiso RolXPermiso[]
+}
+
+===== ./prisma/migrations/migration_lock.toml =====
+# Please do not edit this file manually
+# It should be added in your version-control system (e.g., Git)
+provider = "postgresql"
+===== ./prisma/migrations/20250228062440_init/migration.sql =====
+-- CreateTable
+CREATE TABLE "pedidos" (
+    "id" SERIAL NOT NULL,
+    "descripcion" TEXT NOT NULL,
+    "fecha" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "id_usuario" INTEGER NOT NULL,
+
+    CONSTRAINT "pedidos_pkey" PRIMARY KEY ("id")
+);
+
+-- AddForeignKey
+ALTER TABLE "pedidos" ADD CONSTRAINT "pedidos_id_usuario_fkey" FOREIGN KEY ("id_usuario") REFERENCES "usuarios"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
+
+===== ./prisma/migrations/20250226111831_ajuste_relaciones/migration.sql =====
+-- CreateTable
+CREATE TABLE "Estado" (
+    "id" SERIAL NOT NULL,
+    "nombre" TEXT NOT NULL,
+    "descripcion" TEXT,
+
+    CONSTRAINT "Estado_pkey" PRIMARY KEY ("id")
+);
+
+-- CreateTable
+CREATE TABLE "Permiso" (
+    "id" SERIAL NOT NULL,
+    "nombre" TEXT NOT NULL,
+    "descripcion" TEXT,
+
+    CONSTRAINT "Permiso_pkey" PRIMARY KEY ("id")
+);
+
+-- CreateTable
+CREATE TABLE "Rol" (
+    "id" SERIAL NOT NULL,
+    "nombre" TEXT NOT NULL,
+    "descripcion" TEXT,
+
+    CONSTRAINT "Rol_pkey" PRIMARY KEY ("id")
+);
+
+-- CreateTable
+CREATE TABLE "rol_x_permiso" (
+    "id_rol" INTEGER NOT NULL,
+    "id_permiso" INTEGER NOT NULL,
+
+    CONSTRAINT "rol_x_permiso_pkey" PRIMARY KEY ("id_rol","id_permiso")
+);
+
+-- CreateTable
+CREATE TABLE "usuarios" (
+    "id" SERIAL NOT NULL,
+    "email" TEXT NOT NULL,
+    "passwd" TEXT NOT NULL,
+    "id_rol" INTEGER NOT NULL,
+    "id_estado" INTEGER NOT NULL,
+
+    CONSTRAINT "usuarios_pkey" PRIMARY KEY ("id")
+);
+
+-- CreateIndex
+CREATE UNIQUE INDEX "Estado_nombre_key" ON "Estado"("nombre");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "Permiso_nombre_key" ON "Permiso"("nombre");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "Rol_nombre_key" ON "Rol"("nombre");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "usuarios_email_key" ON "usuarios"("email");
+
+-- AddForeignKey
+ALTER TABLE "rol_x_permiso" ADD CONSTRAINT "rol_x_permiso_id_rol_fkey" FOREIGN KEY ("id_rol") REFERENCES "Rol"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
+
+-- AddForeignKey
+ALTER TABLE "rol_x_permiso" ADD CONSTRAINT "rol_x_permiso_id_permiso_fkey" FOREIGN KEY ("id_permiso") REFERENCES "Permiso"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
+
+-- AddForeignKey
+ALTER TABLE "usuarios" ADD CONSTRAINT "usuarios_id_rol_fkey" FOREIGN KEY ("id_rol") REFERENCES "Rol"("id") ON DELETE RESTRICT ON UPDATE NO ACTION;
+
+-- AddForeignKey
+ALTER TABLE "usuarios" ADD CONSTRAINT "usuarios_id_estado_fkey" FOREIGN KEY ("id_estado") REFERENCES "Estado"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
+
+===== ./prisma/migrations/20250226115233_init/migration.sql =====
+/*
+  Warnings:
+
+  - Added the required column `nombre` to the `usuarios` table without a default value. This is not possible if the table is not empty.
+
+*/
+-- AlterTable
+ALTER TABLE "usuarios" ADD COLUMN     "nombre" TEXT NOT NULL;
+
+===== ./prisma/migrations/20250228062636_init/migration.sql =====
+/*
+  Warnings:
+
+  - Added the required column `id_estado` to the `pedidos` table without a default value. This is not possible if the table is not empty.
+
+*/
+-- AlterTable
+ALTER TABLE "pedidos" ADD COLUMN     "id_estado" INTEGER NOT NULL;
+
+-- AddForeignKey
+ALTER TABLE "pedidos" ADD CONSTRAINT "pedidos_id_estado_fkey" FOREIGN KEY ("id_estado") REFERENCES "Estado"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
+

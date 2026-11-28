@@ -54,6 +54,7 @@ docker run --name psql -e POSTGRES_USER=ciro -e POSTGRES_PASSWORD=tu_contraseña
 Si la base de datos `bd_mims` no existe, créala con:
 
 ```bash
+podman run --rm -it -v "$(pwd)":/app:z -w /app node:22-alpine npm install 
 docker exec -it psql psql -U postgres -c "CREATE DATABASE bd_mims;"
 ```
 

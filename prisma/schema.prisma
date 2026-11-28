@@ -11,20 +11,7 @@ model Estado {
   id          Int       @id @default(autoincrement())
   nombre      String    @unique
   descripcion String?
-  pedidos     Pedido[]
   usuarios    Usuario[]
-}
-
-model Pedido {
-  id          Int      @id @default(autoincrement())
-  descripcion String
-  fecha       DateTime @default(now())
-  id_usuario  Int
-  id_estado   Int
-  estado      Estado   @relation(fields: [id_estado], references: [id])
-  usuario     Usuario  @relation(fields: [id_usuario], references: [id])
-
-  @@map("pedidos")
 }
 
 model Permiso {
@@ -59,7 +46,6 @@ model Usuario {
   id_rol    Int
   id_estado Int
   nombre    String
-  pedidos   Pedido[]
   estado    Estado   @relation(fields: [id_estado], references: [id])
   rol       Rol      @relation(fields: [id_rol], references: [id], onUpdate: NoAction)
 

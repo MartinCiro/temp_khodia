@@ -1,6 +1,6 @@
 services:
   database:
-    image: postgres:latest
+    image: docker.io/library/postgres:15-alpine
     container_name: psql2
     restart: always
     environment:
@@ -10,50 +10,74 @@ services:
     ports:
       - "5432:5432"
     volumes:
-      - pg_data:/var/lib/postgresql/data  
-      - ./src/bd_backup/backup.dump:/docker-entrypoint-initdb.d/backup.dump
-    entrypoint: ["/bin/bash", "-c", "docker-entrypoint.sh postgres & sleep 10 && pg_restore -U postgres -d bd_mims --no-owner --no-privileges /docker-entrypoint-initdb.d/backup.dump && psql -U postgres -d bd_mims -f /docker-entrypoint-initdb.d/ajustar_secuencias.sql"]
+      - pg_data:/var/lib/postgresql/data:z
+      - ./src/bd_backup/backup.dump:/docker-entrypoint-initdb.d/backup.dump:z
+    entrypoint: ["/bin/sh", "-c", "docker-entrypoint.sh postgres & sleep 10 && pg_restore -U postgres -d bd_mims --no-owner --no-privileges /docker-entrypoint-initdb.d/backup.dump && psql -U postgres -d bd_mims -f /docker-entrypoint-initdb.d/ajustar_secuencias.sql"]
     networks:
-      - app_network
+      - khodia-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d bd_mims"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
 
   app:
-    build: .
-    env_file:
-      - .env
+    build:
+      context: .
+      dockerfile: Containerfile.dev
     container_name: nestjs_app
     restart: always
     depends_on:
-      - database
+      database:
+        condition: service_healthy
+      redis:
+        condition: service_started
     ports:
       - "4000:4000"
     environment:
       - NODE_ENV=Dev
+      - PORT=4000
       - DB_HOST=database
       - DB_PORT=5432
       - DB_USER=postgres
       - DB_PASSWORD=ciro
       - DB_NAME=bd_mims
       - NATS_URL=nats://nats:4222
+      - COOKIE_SECRET=dev-super-secret-key-min-32-chars-for-local-testing!!
+      - REDIS_URL=redis://svc-identity-redis-dev:6379
     volumes:
-      - .:/usr/src/app
-      - /usr/src/app/node_modules
+      - .:/app:z
+      - /app/node_modules
     networks:
-      - app_network
-    command: ["sh", "-c", "npm install && npm run dev"]
+      - khodia-net
+    command: sh -c "npm install && npm run dev"
 
   nats:
-    image: nats:latest
+    image: docker.io/library/nats:latest
     container_name: nats_server
     restart: always
     ports:
       - "4222:4222"
       - "8222:8222"
     networks:
-      - app_network
+      - khodia-net
+
+  redis:
+    image: redis:7-alpine
+    container_name: svc-identity-redis-dev
+    restart: unless-stopped
+    command: redis-server --appendonly yes
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_dev_data:/data:z
+    networks:
+      - khodia-net
 
 networks:
-  app_network:
+  khodia-net:
     driver: bridge
 
 volumes:
   pg_data:
+  redis_dev_data:
